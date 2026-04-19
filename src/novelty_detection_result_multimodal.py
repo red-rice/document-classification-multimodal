@@ -1,14 +1,7 @@
-# Multimodal novelty detection results (LayoutLMv3)
-#
-# display format
-# --------------------------------------------------
-# loss    |   FPR↓   |   AUC↑   |   F1↑   |   COV↑
-# --------------------------------------------------
-# margin* |    2.10  |   98.55  |   94.02 |   95.05
-
 import argparse
+import json
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Tuple, Optional
 
 import numpy as np
 import torch
@@ -53,14 +46,6 @@ def find_ckpts(ckpt_dir: Path) -> List[Tuple[str, Path]]:
     return found
 
 
-def compute_scores(train_index, embeddings: np.ndarray) -> np.ndarray:
-    scores = np.zeros((embeddings.shape[0],), dtype=np.float32)
-    for i in range(embeddings.shape[0]):
-        s, _, _ = knn1_score_and_neighbor(train_index, embeddings[i])
-        scores[i] = s
-    return scores
-
-
 def compute_scores_preds_nns(train_index, embeddings: np.ndarray, logits: np.ndarray):
     scores = np.zeros((embeddings.shape[0],), dtype=np.float32)
     preds = logits.argmax(axis=1).astype(np.int64)
@@ -81,7 +66,13 @@ def make_knn_star_scores(scores: np.ndarray, preds: np.ndarray, nn_labels: np.nd
     return out
 
 
-def eval_one_checkpoint(project_root: Path, ckpt_path: Path, cfg: TrainConfig, tpr_target: float) -> dict:
+def eval_one_checkpoint(
+    project_root: Path,
+    ckpt_path: Path,
+    cfg: TrainConfig,
+    tpr_target: float,
+    save_dir: Optional[Path] = None,
+) -> dict:
     paths = Paths(
         project_root=project_root,
         qs_ocr_large_dir=project_root / "rvl-cdip-text",
@@ -143,10 +134,34 @@ def eval_one_checkpoint(project_root: Path, ckpt_path: Path, cfg: TrainConfig, t
         debug_samples=test_limit,
     )
 
-    train_loader = DataLoader(train_ds, batch_size=8, shuffle=False, num_workers=cfg.num_workers, pin_memory=(device.type == "cuda"))
-    val_loader = DataLoader(val_ds, batch_size=8, shuffle=False, num_workers=cfg.num_workers, pin_memory=(device.type == "cuda"))
-    test_loader = DataLoader(test_ds, batch_size=8, shuffle=False, num_workers=cfg.num_workers, pin_memory=(device.type == "cuda"))
-    ood_loader = DataLoader(ood_ds, batch_size=8, shuffle=False, num_workers=cfg.num_workers, pin_memory=(device.type == "cuda"))
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=8,
+        shuffle=False,
+        num_workers=cfg.num_workers,
+        pin_memory=(device.type == "cuda"),
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=8,
+        shuffle=False,
+        num_workers=cfg.num_workers,
+        pin_memory=(device.type == "cuda"),
+    )
+    test_loader = DataLoader(
+        test_ds,
+        batch_size=8,
+        shuffle=False,
+        num_workers=cfg.num_workers,
+        pin_memory=(device.type == "cuda"),
+    )
+    ood_loader = DataLoader(
+        ood_ds,
+        batch_size=8,
+        shuffle=False,
+        num_workers=cfg.num_workers,
+        pin_memory=(device.type == "cuda"),
+    )
 
     train_emb, _, train_y = extract_embeddings_and_logits_multimodal(model, train_loader, device=str(device))
     val_emb, _, _ = extract_embeddings_and_logits_multimodal(model, val_loader, device=str(device))
@@ -190,6 +205,61 @@ def eval_one_checkpoint(project_root: Path, ckpt_path: Path, cfg: TrainConfig, t
     knn_m = compute_end_to_end_metrics(test_y, is_id_test_knn, pred_knn, is_id_ood_knn)
     knn_star_m = compute_end_to_end_metrics(test_y, is_id_test_knn_star, pred_knn_star, is_id_ood_knn_star)
 
+    stem = ckpt_path.stem
+    artifacts = {
+        "id_scores_knn": f"{stem}_id_scores_knn.npy",
+        "ood_scores_knn": f"{stem}_ood_scores_knn.npy",
+        "id_scores_knn_star": f"{stem}_id_scores_knn_star.npy",
+        "ood_scores_knn_star": f"{stem}_ood_scores_knn_star.npy",
+        "id_pred_labels": f"{stem}_id_pred_labels.npy",
+        "id_nn_labels": f"{stem}_id_nn_labels.npy",
+        "ood_pred_labels": f"{stem}_ood_pred_labels.npy",
+        "ood_nn_labels": f"{stem}_ood_nn_labels.npy",
+        "id_test_y_true": f"{stem}_id_test_y_true.npy",
+        "theta": theta,
+    }
+
+    if save_dir is not None:
+        save_dir.mkdir(parents=True, exist_ok=True)
+
+        np.save(save_dir / artifacts["id_scores_knn"], id_scores.astype(np.float32))
+        np.save(save_dir / artifacts["ood_scores_knn"], ood_scores.astype(np.float32))
+        np.save(save_dir / artifacts["id_scores_knn_star"], id_scores_star.astype(np.float32))
+        np.save(save_dir / artifacts["ood_scores_knn_star"], ood_scores_star.astype(np.float32))
+
+        np.save(save_dir / artifacts["id_pred_labels"], id_pred_for_score.astype(np.int64))
+        np.save(save_dir / artifacts["id_nn_labels"], id_nn_for_score.astype(np.int64))
+        np.save(save_dir / artifacts["ood_pred_labels"], ood_pred_for_score.astype(np.int64))
+        np.save(save_dir / artifacts["ood_nn_labels"], ood_nn_for_score.astype(np.int64))
+        np.save(save_dir / artifacts["id_test_y_true"], test_y.astype(np.int64))
+
+        metrics_payload = {
+            "checkpoint": str(ckpt_path),
+            "split": {
+                "train_samples": train_limit if train_limit is not None else "full",
+                "val_samples": val_limit if val_limit is not None else "full",
+                "test_samples": test_limit if test_limit is not None else "full",
+            },
+            "tpr_target": tpr_target,
+            "theta": float(theta),
+            "knn": {
+                "fpr_at_tpr": knn_fpr,
+                "auc": knn_auc,
+                "f1": knn_m.f1 * 100.0,
+                "cov": knn_m.cov * 100.0,
+            },
+            "knn_star": {
+                "fpr_at_tpr": knn_star_fpr,
+                "auc": knn_star_auc,
+                "f1": knn_star_m.f1 * 100.0,
+                "cov": knn_star_m.cov * 100.0,
+            },
+            "artifacts": artifacts,
+        }
+
+        with open(save_dir / f"{stem}_metrics.json", "w", encoding="utf-8") as f:
+            json.dump(metrics_payload, f, indent=2)
+
     return {
         "knn_fpr": knn_fpr,
         "knn_auc": knn_auc,
@@ -199,6 +269,7 @@ def eval_one_checkpoint(project_root: Path, ckpt_path: Path, cfg: TrainConfig, t
         "knn_star_auc": knn_star_auc,
         "knn_star_f1": knn_star_m.f1 * 100.0,
         "knn_star_cov": knn_star_m.cov * 100.0,
+        "artifacts": artifacts,
     }
 
 
@@ -238,6 +309,7 @@ def main():
     ap.add_argument("--train_samples", type=str, default=None, help="Training samples or 'full'.")
     ap.add_argument("--val_samples", type=str, default=None, help="Validation samples or 'full'.")
     ap.add_argument("--test_samples", type=str, default=None, help="Test/OOD samples or 'full'.")
+    ap.add_argument("--save_dir", type=str, default="novelty_outputs_multimodal")
     args = ap.parse_args()
 
     cfg = TrainConfig()
@@ -251,6 +323,9 @@ def main():
         cfg.val_samples = _parse_samples(args.val_samples)
     if args.test_samples is not None:
         cfg.test_samples = _parse_samples(args.test_samples)
+
+    save_dir = Path(args.save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
 
     if args.ckpt is not None:
         ckpt_path = Path(args.ckpt)
@@ -267,7 +342,13 @@ def main():
     results = []
     for loss, ckpt_path in ckpts:
         print(f"\n--- Evaluating {loss} ({ckpt_path.name}) ---")
-        m = eval_one_checkpoint(Path(args.project_root), ckpt_path, cfg, tpr_target=args.tpr)
+        m = eval_one_checkpoint(
+            Path(args.project_root),
+            ckpt_path,
+            cfg,
+            tpr_target=args.tpr,
+            save_dir=save_dir,
+        )
         results.append((loss, m))
 
     tpr_pct = int(args.tpr * 100)
@@ -278,6 +359,7 @@ def main():
     print(f"  FPR = FPR@TPR{tpr_pct}  |  AUC from ID-test vs OOD scores")
     print("  KNN uses raw 1NN distance score")
     print("  KNN* uses raw 1NN distance score gated by consensus agreement (pred == 1NN label)")
+    print(f"  Saved raw OOD score artifacts to: {save_dir}")
 
 
 if __name__ == "__main__":
